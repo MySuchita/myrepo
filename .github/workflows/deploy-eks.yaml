@@ -1,0 +1,85 @@
+name: deploy-to-eks-clusters
+on:
+  workflow_dispatch:
+    inputs:
+      image_name:
+        description: 'Name of the image'
+        required: true
+        default: "UNSET"
+        type: choice
+        options:
+          - aotqueueingservice
+          - automated-monthly-billing
+          - billing-hca-revshare
+          - billing-send-invoices
+          - cancel-invoices
+          - common-corpsys-data
+          - common-schedular
+          - corp-file-netsuite-processor
+          - corp-artifactprocessor
+          - customer-consolidation
+          - hrcdatatransfer
+          - hwm-service
+          - pdf-statements
+          - printfloor-integration
+          - printfloor-purge-job
+          - printfloor-router-service
+          - register-tax
+          - revshare
+          - revsharestaging
+          - send-payments
+          - send-prebill
+          - site-postage
+          - ui-job-dashboard-application
+          - dvpay-application-node
+          - dvpay-backend-service
+          - ui-job-mhc-payment-application
+
+      tag_value:
+        description: 'Tag value for the image'
+        required: true
+        default: "UNSET"
+      environment:
+        description: 'Deployment Environment'
+        required: true
+        default: qa
+        type: choice
+        options:
+          - dev
+          - qa
+          - prod
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+jobs:
+  deploy:
+    runs-on: arc-runner-set
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v2
+        with:
+          python-version: '3.x'
+
+      - name: Install Ansible
+        run: |
+          python -m pip install ansible
+
+      - name: Deploy to eks non-prod
+        if: inputs.environment == 'dev' || inputs.environment == 'qa'
+        run: |
+          ansible-playbook tower_launch_job.yml --extra-vars "env=${{ inputs.environment }} image=${{ inputs.image_name }} branch=Initial \
+          tower_credential=54,118,131 tower_oauthtoken=${{ secrets.TOWER_OAUTH_TOKEN }} version=${{ inputs.tag_value }} kube_platform=eks \
+          namespace=corpsys exec_env=base-aws"
+      
+      - name: Deploy to eks prod
+        if: inputs.environment == 'prod'
+        run: |
+          ansible-playbook tower_launch_job.yml --extra-vars "env=prod image=${{ inputs.image_name }} branch=Initial \
+          tower_credential=65,118,131 tower_oauthtoken=${{ secrets.TOWER_OAUTH_TOKEN }} version=${{ inputs.tag_value }} kube_platform=eks \
+          namespace=corpsys exec_env=base-aws"

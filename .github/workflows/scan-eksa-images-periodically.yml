@@ -1,0 +1,131 @@
+name: cronjob-to-scan-prod-eksa-corpsys-images-weekly
+
+on:
+  #push:
+    #branches:
+      #- "main"
+    #paths:
+      #- "application-images/**"
+      #- ".github/workflows/scan-images-periodically.yml"
+  schedule:
+    - cron: "0 11 * * 1" # Every Monday at 11am UTC
+
+env:
+  DOCKER_BUILDKIT: "1"
+  ACR_HOST: eus1acrprod.azurecr.io
+
+defaults:
+  run:
+    working-directory: application-images
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+jobs:
+  image-metadata:
+    runs-on: arc-runner-set
+    outputs:
+      matrix: ${{ steps.generate-matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install jq
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq
+      - name: Query images list for a matrix of source registry paths
+        id: generate-matrix
+        run: |
+          MATRIX_JSON=$(cat images-eksa-prod.json | jq -c '[.images[].src]')
+          echo "matrix=${MATRIX_JSON}" >> $GITHUB_OUTPUT
+
+  container-scan:
+    needs: image-metadata
+    runs-on: arc-runner-set
+    continue-on-error: true
+    strategy:
+      max-parallel: 8
+      matrix:
+        images: ${{ fromJson(needs.image-metadata.outputs.matrix) }}
+    env:
+      SRC_IMAGE: ${{ matrix.images }}
+      WORKING_DIRECTORY: application-images
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt update
+          sudo apt --yes --no-install-recommends install curl jq git
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Configure to assume 164638511672:role/github
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: us-east-1
+          role-to-assume: arn:aws:iam::164638511672:role/github
+
+      - name: Retrieve Credentials from azure/eus1acrprod-token
+        uses: aws-actions/aws-secretsmanager-get-secrets@v2
+        with:
+          secret-ids: azure/eus1acrprod-token
+          parse-json-secrets: true
+    
+      # Environment vars used are created from populate-secrets
+      - name: Azure Container Registry Login
+        uses: Azure/docker-login@v1
+        with:
+          # Container registry server url
+          login-server: ${{ env.ACR_HOST }}
+          # Container registry username
+          username: ${{ env.AZURE_EUS1ACRPROD_TOKEN_USERNAME }}
+          # Container registry password
+          password: ${{ env.AZURE_EUS1ACRPROD_TOKEN_PASSWORD }}
+
+      - name: Pull image
+        run: | 
+          docker pull ${{ env.SRC_IMAGE }}
+
+      - name: image name
+        id: image-name
+        run: |
+          derived_image_name=$(echo ${{ env.SRC_IMAGE }} | grep -oP '(?<=/)[^/:]+(?=:)')
+          echo "IMAGE_NAME=$derived_image_name" >> "$GITHUB_ENV"
+
+      - name: image tag
+        id: image-tag
+        run: |
+          derived_image_tag=$(echo ${{ env.SRC_IMAGE }} | grep -oP '(?<=:).*')
+          echo "IMAGE_TAG=$derived_image_tag" >> "$GITHUB_ENV"
+
+      - name: Run container-scan Action
+        uses: datavant/datavant-actions/security/container-scan@v2
+        with:
+          image: ${{ env.SRC_IMAGE }}
+          file: .
+          pod_name: App-CorpSys
+          app_name: ${{ env.IMAGE_NAME }}
+          federal: false
+          commercial: true
+
+      - name: Slack Notification
+        if: failure()
+        uses: rtCamp/action-slack-notify@master
+        env:
+          SLACK_CHANNEL: "#corpsys-images-wiz-scan-results"
+          SLACK_MSG_AUTHOR: "github-actions"
+          SLACK_COLOR: "#ff0033"
+          SLACK_ICON_EMOJI: ":sadpanda:"
+          SLACK_MESSAGE: |
+            Image Name: ${{ env.IMAGE_NAME }}
+            Tag value: ${{ env.IMAGE_TAG }}
+            Failing Workflow: ${{ github.workflow }}
+            Run Details: <https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|View Workflow Run>
+          SLACK_TITLE: |
+            ${{ env.IMAGE_NAME }} image scan failed :hammer: :wrench:
+          SLACK_USERNAME: Github Actions
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}

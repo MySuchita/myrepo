@@ -1,0 +1,84 @@
+name: deploy-to-ec2-instances
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: 'Name of the application'
+        required: true
+        default: "UNSET"
+        type: choice
+        options:
+          - caagent
+          - corpweb
+          - edisclose
+          - healthportservice
+          - members
+          - passwordmaintenance
+          - passwordvalidation
+          - portal
+          - reponline
+          - ssatransmissionprocess
+          - ASMAlertService
+      server:
+        description: 'Servers to deploy app'
+        required: true
+        default: "UNSET"
+        type: choice
+        options:
+          - caagent
+          - corpweb
+          - edelivery
+          - edisclose
+          - reponline
+          - pwdmaint
+          - ssaprocess
+          - asm
+        
+      tag_value:
+        description: 'Tag value for the application'
+        required: true
+        default: "UNSET"
+      environment:
+        description: 'Deployment Environment'
+        required: true
+        default: dev
+        type: choice
+        options:
+          - dev
+          - qa
+          - prod
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+jobs:
+  deploy:
+    runs-on: arc-runner-set
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v2
+        with:
+          python-version: '3.x'
+
+      - name: Install Ansible
+        run: |
+          python -m pip install ansible
+
+      - name: Deploy to ec2 non-prod
+        if: inputs.environment == 'dev' || inputs.environment == 'qa'
+        run: |
+          ansible-playbook ec2_tower_launch_job.yaml --extra-vars "env=${{ inputs.environment }} app_name=${{ inputs.app_name }} \
+          productname=${{ inputs.server }} tower_credential=16,23,54,131 tower_oauthtoken=${{ secrets.TOWER_OAUTH_TOKEN }} version=${{ inputs.tag_value }} \
+          instance=32"
+      
+      - name: Deploy to ec2 prod
+        if: inputs.environment == 'prod'
+        run: |
+          ansible-playbook ec2_tower_launch_job.yaml --extra-vars "env=prod app_name=${{ inputs.app_name }} \
+          productname=${{ inputs.server }} tower_credential=16,23,65,131 tower_oauthtoken=${{ secrets.TOWER_OAUTH_TOKEN }} version=${{ inputs.tag_value }} \
+          instance=34"

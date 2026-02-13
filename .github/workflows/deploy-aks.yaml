@@ -1,0 +1,113 @@
+name: deploy-to-aks-clusters
+on:
+  workflow_dispatch:
+    inputs:
+      image_name:
+        description: 'Name of the image'
+        required: true
+        default: "UNSET"
+        type: choice
+        options:
+          - corpapi
+          - corp-fedex-address-validation-svc
+          - corp-file-netsuite-processor
+          - common-corp-secrets
+          - connolly-billing
+          - connolly-file-processor
+          - connolly-getbilling-ack-err
+          - connolly-request
+          - connolly-response
+          - connolly-response-ack-err
+          - dvpay-application-node
+          - dvpay-backend-service
+          - eds-acknowledgment-consumer-service
+          - eds-asac-consumer-service
+          - eds-bundling-consumer-service
+          - eds-customer-dispatcher
+          - eds-delinquency-consumer-service
+          - efs-mass-cancel
+          - efs-mass-prebill
+          - efs-token-refresh-service
+          - efs-web-service
+          - emonthlybilling
+          - hca-hpf-filetransfer
+          - hca-hpf-ftpcomplete
+          - hca-hpf-psv
+          - hca-hpf-tiff-pdf-conversion
+          - healthportemailservice
+          - highradius-billable-invoices
+          - humanamatchservice
+          - hwm-service
+          - invoicer-agent-service
+          - invoicer-cdr-service
+          - invoicer-generator-service
+          - invoicer-report-service
+          - ma-reorg-service
+          - manual-monthlyinvoices
+          - monthlyimageshighradius
+          - moveimages-highradius
+          - monitoring-service
+          - pay
+          - pdfworkerservice
+          - pdf-tiff-conversion
+          - revshare-statement-generation-svc
+          - scheduler-celery
+          - scheduler-scheduler-api
+          - ssa-barcode-zip-service
+          - ssa-service
+          - ssa-image-creation-service
+          - sweeperjob
+          - tiffworkerservice
+          - ui-dashboard
+          - ui-file-upload-console
+          - ui-statement-application
+          - unloadmanager-service
+
+      tag_value:
+        description: 'Tag value for the image'
+        required: true
+        default: "UNSET"
+      environment:
+        description: 'Deployment Environment'
+        required: true
+        default: qa
+        type: choice
+        options:
+          - dev
+          - qa
+          - prod
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+jobs:
+  deploy:
+    runs-on: arc-runner-set
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v2
+        with:
+          python-version: '3.x'
+
+      - name: Install Ansible
+        run: |
+          python -m pip install ansible
+
+      - name: Deploy to aks non-prod
+        if: inputs.environment == 'dev' || inputs.environment == 'qa'
+        run: |
+          ansible-playbook tower_launch_job.yml --extra-vars "env=${{ inputs.environment }} image=${{ inputs.image_name }} branch=Initial \
+          tower_credential=73,118,131 tower_oauthtoken=${{ secrets.TOWER_OAUTH_TOKEN }} version=${{ inputs.tag_value }} kube_platform=aks \
+          namespace=corpsys-${{ inputs.environment }} exec_env=base-azure"
+      
+      - name: Deploy to aks prod
+        if: inputs.environment == 'prod'
+        run: |
+          ansible-playbook tower_launch_job.yml --extra-vars "env=prod image=${{ inputs.image_name }} branch=Initial \
+          tower_credential=74,118,131 tower_oauthtoken=${{ secrets.TOWER_OAUTH_TOKEN }} version=${{ inputs.tag_value }} kube_platform=aks \
+          namespace=corpsys-prod exec_env=base-azure"

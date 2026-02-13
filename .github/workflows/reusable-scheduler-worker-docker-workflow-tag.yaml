@@ -1,0 +1,379 @@
+name: reusable-scheduler-worker-docker-workflow
+
+on:
+  workflow_call:
+    inputs:
+      docker_working_dir:
+        required: true
+        type: string
+      registry_prefix:
+        required: true
+        type: string
+        default: "UNSET"
+      commercial:
+        required: true
+        type: string
+      federal:
+        required: true
+        type: string
+      pod_name:
+        type: string
+        default: "UNTAGGED"
+      app_name:
+        type: string
+        default: "UNTAGGED"
+      deploy_platform:
+        type: string
+        default: "UNTAGGED"
+      branch_name:
+        type: string
+        default: "UNTAGGED"
+      major:
+        type: string
+        default: "UNTAGGED"
+      minor:
+        type: string
+        default: "UNTAGGED"
+      patch:
+        type: string
+        default: "UNTAGGED"
+
+env:
+  DOCKER_BUILDKIT: "1"
+  ACR_HOST: eus1acrprod.azurecr.io
+  ECR_HOST: 848097815889.dkr.ecr.us-east-1.amazonaws.com
+  
+permissions:
+  contents: write
+  id-token: write
+  pull-requests: write
+
+jobs:
+  helm-lint:
+    runs-on:
+      - arc-runner-set
+    container:
+      image: alpine/helm:3.12.3
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+      - run: helm lint helm/ --values=helm/values.yaml
+
+  ansible-lint:
+    runs-on:
+      - arc-runner-set
+    container:
+      image: registry.gitlab.com/pipeline-components/ansible-lint:latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+      - run: ansible-lint --version
+      - run: git ls-files | grep -E "\.yml$" | grep -v vault | xargs ansible-lint -q --exclude deploy --exclude Dockerfile \ --exclude helm --exclude src \ --exclude .github 
+
+  metadata:
+    runs-on: arc-runner-set
+    defaults:
+      run:
+        working-directory: .
+    outputs:
+      matrix: ${{ steps.generate-matrix.outputs.matrix }}
+    steps:
+      - name: Install jq
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq
+      - uses: actions/checkout@v4
+      - name: generate matrix
+        id: generate-matrix
+        run: |
+          MATRIX_JSON=$(ls Dockerfile-* | jq -R -s -c 'split("\n")[:-1]')
+          echo "matrix=${MATRIX_JSON}" >> $GITHUB_OUTPUT
+      
+  build-push-scan:
+  needs: [metadata, helm-lint, ansible-lint]
+  strategy:
+    matrix:
+      dockerfile: ${{ fromJson(needs.metadata.outputs.matrix) }}
+  # Expose the computed tag as a job output
+  outputs:
+    tagVersion: ${{ steps.expose_tag.outputs.tagVersion }}
+ 
+  env:
+    CONTAINER_FILES: ${{ matrix.dockerfile }}
+    WORKING_DIRECTORY: ${{ inputs.docker_working_dir }}
+    # Base image prefix (will be extended later with parsed service name and VERSION_TAG)
+    IMAGE_NAME: ${{ inputs.registry_prefix }}/${{ inputs.app_name }}
+ 
+  runs-on: arc-runner-set
+  defaults:
+    run:
+      working-directory: ${{ inputs.docker_working_dir }}
+ 
+  steps:
+    - name: checkout repo
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+ 
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+ 
+    - name: Configure to assume 164638511672:role/github
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-region: us-east-1
+        role-to-assume: arn:aws:iam::164638511672:role/github
+ 
+    # Log into the ECR registry in CVP account
+    - name: Login to Amazon ECR
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@v2
+      env:
+        AWS_USE_FIPS_ENDPOINT: "true"
+      with:
+        registries: "164638511672"
+ 
+    # Capture the ECR registry host for later (needed if deploy_platform == 'eks')
+    - name: Export ECR_HOST
+      run: echo "ECR_HOST=${{ steps.login-ecr.outputs.registry }}" >> "$GITHUB_ENV"
+ 
+    - name: Retrieve Credentials from azure/eus1acrprod-token
+      if: (inputs.deploy_platform == 'aks' || inputs.deploy_platform == 'eksa')
+      uses: aws-actions/aws-secretsmanager-get-secrets@v2
+      with:
+        secret-ids: azure/eus1acrprod-token
+        parse-json-secrets: true
+ 
+    - name: Login to ACR in shared subscription
+      if: (inputs.deploy_platform == 'aks' || inputs.deploy_platform == 'eksa')
+      uses: docker/login-action@v3
+      with:
+        registry: "${{ env.ACR_HOST }}"
+        username: "${{ env.AZURE_EUS1ACRPROD_TOKEN_USERNAME }}"
+        password: "${{ env.AZURE_EUS1ACRPROD_TOKEN_PASSWORD }}"
+ 
+    - name: Parse image name from dockerfile name
+      uses: actions-ecosystem/action-regex-match@v2
+      id: regex-match
+      with:
+        text: ${{ env.CONTAINER_FILES }}
+        regex: '^Dockerfile-(.*?)$'
+ 
+    - name: Validate parsed image name
+      run: |
+        if [ -z "${{ steps.regex-match.outputs.group1 }}" ]; then
+          echo "Could not parse image name from '${{ env.CONTAINER_FILES }}' (expected Dockerfile-<name>)"
+          exit 1
+        fi
+        echo "SERVICE_NAME=${{ steps.regex-match.outputs.group1 }}" >> "$GITHUB_ENV"
+ 
+    - name: Add SHORT_SHA env property with commit short sha
+      run: echo "SHORT_SHA=$(echo ${{ github.sha }} | cut -c1-8)" >> "$GITHUB_ENV"
+ 
+    - name: Tag Versioning
+      id: tag_version
+      if: >-
+        startsWith(github.ref, 'refs/heads/develop') ||
+        startsWith(github.ref, 'refs/heads/feature/') ||
+        startsWith(github.ref, 'refs/heads/develop-eks') ||
+        startsWith(github.ref, 'refs/heads/develop-eksa') ||
+        startsWith(github.ref, 'refs/heads/develop-wizscan') ||
+        startsWith(github.ref, 'refs/heads/develop-dvpay')
+      run: |
+        tag_value="v${{ inputs.major }}.${{ inputs.minor }}.${{ inputs.patch }}-${SHORT_SHA}"
+        echo "VERSION_TAG=$tag_value" >> "$GITHUB_ENV"
+        echo "Computed VERSION_TAG=$tag_value"
+ 
+    - name: Check if Tag Exists
+      id: check_tag
+      if: >-
+        startsWith(github.ref, 'refs/heads/develop') ||
+        startsWith(github.ref, 'refs/heads/feature/') ||
+        startsWith(github.ref, 'refs/heads/develop-eks') ||
+        startsWith(github.ref, 'refs/heads/develop-eksa') ||
+        startsWith(github.ref, 'refs/heads/develop-wizscan') ||
+        startsWith(github.ref, 'refs/heads/develop-dvpay')
+      run: |
+        if git ls-remote --tags origin "refs/tags/${VERSION_TAG}" | grep -q "refs/tags/${VERSION_TAG}"; then
+          echo "TAG_EXISTS=true" >> "$GITHUB_ENV"
+        else
+          echo "TAG_EXISTS=false" >> "$GITHUB_ENV"
+        fi
+        echo "TAG_EXISTS=$(grep TAG_EXISTS $GITHUB_ENV | tail -n1)"
+ 
+    # Create tag only if it does not exist (recommended)
+    - name: Create Git tag
+      if: ${{ env.TAG_EXISTS == 'false' }}
+      run: |
+        echo "Creating tag ${VERSION_TAG}"
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        git tag -a "${VERSION_TAG}" -m "Automated tag ${VERSION_TAG}"
+        git push origin "${VERSION_TAG}"
+ 
+    # Optional: Force-update tag if you WANT to retag the same version (use cautiously)
+    # - name: Force-update Git tag (retag)
+    #   if: ${{ env.TAG_EXISTS == 'true' && startsWith(github.ref, 'refs/heads/develop-dvpay') }}
+    #   run: |
+    #     echo "Force-updating tag ${VERSION_TAG}"
+    #     git config user.name "github-actions[bot]"
+    #     git config user.email "github-actions[bot]@users.noreply.github.com"
+    #     git tag -f -a "${VERSION_TAG}" -m "Retag ${VERSION_TAG} to current commit"
+    #     git push origin -f "${VERSION_TAG}"
+ 
+    # Expose VERSION_TAG to job outputs
+    - name: Expose tag to job outputs
+      id: expose_tag
+      run: echo "tagVersion=${VERSION_TAG}" >> "$GITHUB_OUTPUT"
+ 
+    - name: Generate R/O token
+      id: generate_ro_token
+      uses: actions/create-github-app-token@v1
+      with:
+        app-id: ${{ vars.GH_REPO_RO_APP_ID }}
+        private-key: ${{ secrets.GH_REPO_RO_APP_KEY }}
+        owner: ${{ github.repository_owner }}
+ 
+    - name: Update requirements.txt
+      run: |
+        sed -i "s|https://github.com|https://${{ vars.GH_REPO_RO_APP_ID }}:${{ steps.generate_ro_token.outputs.token }}@github.com|g" requirements.txt
+ 
+    # Build & push to ACR
+    - name: Set the image name for ACR
+      id: acr_image_value
+      if: (inputs.deploy_platform == 'aks' || inputs.deploy_platform == 'eksa')
+      run: |
+        derived_image_name="${{ env.ACR_HOST }}/${{ env.IMAGE_NAME }}-${SERVICE_NAME}:${VERSION_TAG}"
+        echo "IMAGE_NAME=$derived_image_name" >> "$GITHUB_ENV"
+        echo "Using ACR image $derived_image_name"
+ 
+    - name: Build tag, and push the image to Azure ACR
+      id: build-image-acr
+      if: (inputs.deploy_platform == 'aks' || inputs.deploy_platform == 'eksa')
+      uses: docker/build-push-action@v6
+      with:
+        tags: ${{ env.IMAGE_NAME }}
+        file: ${{ env.WORKING_DIRECTORY }}/${{ env.CONTAINER_FILES }}
+        context: "."
+        push: true
+ 
+    # Build & push to ECR
+    - name: Set the image name for ECR
+      id: ecr_image_value
+      if: (inputs.deploy_platform == 'eks')
+      run: |
+        derived_image_name="${ECR_HOST}/${{ env.IMAGE_NAME }}-${SERVICE_NAME}:${VERSION_TAG}"
+        echo "IMAGE_NAME=$derived_image_name" >> "$GITHUB_ENV"
+        echo "Using ECR image $derived_image_name"
+ 
+    - name: Build and tag the image for Amazon ECR
+      id: build-image-ecr
+      if: (inputs.deploy_platform == 'eks')
+      run: |
+        docker build -t "${{ env.IMAGE_NAME }}" -f "${{ env.CONTAINER_FILES }}" .
+ 
+    - name: Configure to assume 848097815889:role/github
+      if: (inputs.deploy_platform == 'eks')
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-region: us-east-1
+        role-to-assume: arn:aws:iam::848097815889:role/github
+ 
+    - name: Login to Amazon ECR (tools)
+      id: login-ecr-tools
+      if: (inputs.deploy_platform == 'eks')
+      uses: aws-actions/amazon-ecr-login@v1
+ 
+    - name: Push the image to Amazon ECR
+      id: push-image-ecr
+      if: (inputs.deploy_platform == 'eks')
+      run: |
+        docker push "${{ env.IMAGE_NAME }}"
+
+    - name: Configure to assume 848097815889:role/github
+      if: (inputs.deploy_platform == 'eks')
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+          aws-region: us-east-1
+          role-to-assume: arn:aws:iam::848097815889:role/github
+
+    - name: Login to Amazon ECR
+      id: login-ecr-tools
+      if: (inputs.deploy_platform == 'eks')
+      uses: aws-actions/amazon-ecr-login@v1
+
+    - name: Push the image to Amazon ECR
+      id: push-image-ecr
+      if: (inputs.deploy_platform == 'eks')
+      run: |
+          docker push ${{ env.IMAGE_NAME }}
+
+    - name: Set up Helm
+      uses: Azure/setup-helm@v4.2.0
+
+    - name: Update Helm chart version
+      run: |
+          sed -i "s/^version:.*/version: ${{ env.VERSION_TAG }}/" helm/Chart.yaml
+
+    - name: Package Helm chart
+      run: |
+          cd helm/
+          helm package .
+
+    - name: Push Helm chart to repository
+      env:
+          HELM_REPO_USERNAME: ${{ secrets.HELM_AUTH_USER }}
+          HELM_REPO_PASSWORD: ${{ secrets.HELM_AUTH_PASSWORD }}
+      run: |
+          cd helm/
+          curl -u $HELM_REPO_USERNAME:$HELM_REPO_PASSWORD https://nexus.cioxhealth.com/repository/helm-corpsystems/ --upload-file *.tgz -v
+
+    - name: Run container-scan Action
+      uses: datavant/datavant-actions/security/container-scan@v2
+      with:
+          image: ${{ env.IMAGE_NAME }}
+          file: ${{ env.WORKING_DIRECTORY }}
+          pod_name: ${{ inputs.pod_name }}
+          app_name: ${{ inputs.app_name }}
+          federal: ${{ inputs.federal }}
+          commercial: ${{ inputs.commercial }}
+  deploy:
+    needs: [build-push-scan]
+    runs-on: arc-runner-set
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        
+      - name: Set up Python
+        uses: actions/setup-python@v2
+        with:
+          python-version: '3.x'
+
+      - name: Install Ansible
+        run: |
+          python -m pip install ansible
+
+      - name: Deploy to eksa
+        if: inputs.deploy_platform == 'eksa'
+        run: |
+          ansible-playbook tower_launch_job.yml --extra-vars "env=dev image=${{ inputs.app_name }} branch=Initial \
+          tower_credential=179,118,131 tower_oauthtoken=${{ secrets.TOWER_OAUTH_TOKEN }} version=${{ needs.build-push-scan.outputs.tagVersion }} \
+          kube_platform=eksa namespace=corpsys-dev exec_env=base-azure"
+
+      - name: Deploy to aks
+        if: inputs.deploy_platform == 'aks'
+        run: |
+          ansible-playbook tower_launch_job.yml --extra-vars "env=dev image=${{ inputs.app_name }} branch=Initial \
+          tower_credential=73,118,131 tower_oauthtoken=${{ secrets.TOWER_OAUTH_TOKEN }} version=${{ needs.build-push-scan.outputs.tagVersion }} \
+          kube_platform=aks namespace=corpsys-dev exec_env=base-azure"
+
+      - name: Deploy to eks
+        if: inputs.deploy_platform == 'eks'
+        run: |
+          ansible-playbook tower_launch_job.yml --extra-vars "env=dev image=${{ inputs.app_name }} branch=Initial \
+          tower_credential=54,118,131 tower_oauthtoken=${{ secrets.TOWER_OAUTH_TOKEN }} version=${{ needs.build-push-scan.outputs.tagVersion }} \
+          kube_platform=eks namespace=corpsys exec_env=base-aws"

@@ -1,0 +1,138 @@
+name: Build-reusable-ASM-apps-workflow
+
+on:
+  workflow_call:
+    inputs:
+      working_dir:
+        required: true
+        type: string
+      pod_name:
+        type: string
+        default: "UNTAGGED"
+      app_name:
+        type: string
+        default: "UNTAGGED"
+      branch_name:
+        type: string
+        default: "UNTAGGED"
+      major:
+        type: string
+        default: "UNTAGGED"
+      minor:
+        type: string
+        default: "UNTAGGED"
+      patch:
+        type: string
+        default: "UNTAGGED"
+      product_name:
+        type: string
+        default: "UNTAGGED"
+
+permissions:
+  contents: write
+  id-token: write
+  pull-requests: write
+
+jobs:
+  
+  build-push-scan:
+    outputs:
+      tagVersion: ${{ env.VERSION_TAG }}
+    env:
+      WORKING_DIRECTORY: ${{ inputs.working_dir }}
+    runs-on: arc-runner-set
+    defaults:
+      run:
+        working-directory: .
+    container:
+      image: corpsystems.docker.cioxhealth.com/dotnet6:dotnetimage
+    steps:
+      - name: Git Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install required command sources
+        run: |
+          apt-get update
+          apt-get install -y rsync zip
+
+      - name: Add SHORT_SHA env property with commit short sha
+        run: echo "SHORT_SHA=`echo ${{ github.sha }} | cut -c1-8`" >> $GITHUB_ENV
+
+      - name: Tag Versioning
+        id: tag_version
+        if: (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/feature')
+        run: |
+          tag_value="v${{ inputs.major }}.${{ inputs.minor }}.${{ inputs.patch }}-${{ env.SHORT_SHA }}"
+          echo "VERSION_TAG=$tag_value" >> "$GITHUB_ENV"
+
+      - name: Check if Tag Exists
+        id: check_tag
+        if: (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/feature')
+        run: |
+          if git ls-remote --tags origin | grep -q "refs/tags/${{ env.VERSION_TAG }}"; then
+            echo "TAG_EXISTS=true" >> "$GITHUB_ENV"
+          else
+            echo "TAG_EXISTS=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Push Tag
+        id: push_tag
+        if: ((github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/feature') && env.TAG_EXISTS == 'false')
+        run: |
+          echo "The version tag is ${{ env.VERSION_TAG }}"
+          git remote -v
+          git tag ${{ env.VERSION_TAG }}
+          git push origin ${{ env.VERSION_TAG }}
+
+      - name: Build .NET application
+        env:
+          NEXUS_USERNAME: ${{ secrets.HELM_AUTH_USER }}
+          NEXUS_PASSWORD: ${{ secrets.HELM_AUTH_PASSWORD }}
+        shell: bash
+        run: |
+              pushd "ASMAlertServiceCore" >/dev/null
+   
+              dotnet restore
+              dotnet build ASMAlertService.sln -c Release --self-contained false
+   
+              popd >/dev/null
+   
+              echo "Creating Build/ASMAlertService"
+              mkdir -p "Build"
+  
+              rsync -r \
+                --exclude='*.config' \
+                --exclude='*.pdb' \
+                --exclude='LICENSE*' \
+                --exclude='local.settings.json' \
+               "ASMAlertServiceCore/TestAlertService2/bin/Release/net6.0/win-x64/" \
+                "Build/ASMAlertService/"
+              cd Build/ASMAlertService/
+              zip -r ASMAlertService-${{ env.VERSION_TAG }}.zip .
+              ls -l
+              curl -u $NEXUS_USERNAME:$NEXUS_PASSWORD https://nexus.cioxhealth.com/repository/binary-private/CorpSystems/ASMAlertService/ --upload-file ASMAlertService-${{ env.VERSION_TAG }}.zip -v
+
+   
+  deploy:
+    needs: [build-push-scan]
+    runs-on: arc-runner-set
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        
+      - name: Set up Python
+        uses: actions/setup-python@v2
+        with:
+          python-version: '3.x'
+
+      - name: Install Ansible
+        run: |
+          python -m pip install ansible
+
+      - name: Deploy to ec2 non-prod
+        run: |
+          ansible-playbook ec2_tower_launch_job.yaml --extra-vars "env=dev productname=${{ inputs.product_name }} app_name=${{ inputs.app_name }} \
+          tower_credential=16,23,54,131 tower_oauthtoken=${{ secrets.TOWER_OAUTH_TOKEN }} version=${{ needs.build-push-scan.outputs.tagVersion }} instance=32"
