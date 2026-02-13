@@ -1,0 +1,72 @@
+name: reusable-container-scan
+on:
+  workflow_dispatch:
+    inputs:
+      image_name:
+        description: 'Full image path and tag'
+        required: true
+        type: string
+        default: 'UNSET'
+      app_name:
+        description: 'Name of the application'
+        required: true
+        type: string
+        default: 'UNSET'
+
+env:
+  DOCKER_BUILDKIT: "1"
+  ACR_HOST: eus1acrprod.azurecr.io
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+jobs:
+  Scan:
+    runs-on: arc-runner-set
+    env:
+      ENVIRONMENT_NAME: ${{ matrix.combination.environment_name }}
+      TOWER_CREDENTIAL: ${{ matrix.combination.tower_credential }}
+      IMAGE_VERSION: ${{ needs.build-push-scan.bump_version.new_version }}
+      NAMESPACE: ${{ matrix.combination.namespace }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Configure to assume 164638511672:role/github
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: us-east-1
+          role-to-assume: arn:aws:iam::164638511672:role/github
+
+      - name: Retrieve Credentials from azure/eus1acrprod-token
+        uses: aws-actions/aws-secretsmanager-get-secrets@v2
+        with:
+          secret-ids: azure/eus1acrprod-token
+          parse-json-secrets: true
+    
+      # Environment vars used are created from populate-secrets
+      - name: Azure Container Registry Login
+        uses: Azure/docker-login@v1
+        with:
+          # Container registry server url
+          login-server: ${{ env.ACR_HOST }}
+          # Container registry username
+          username: ${{ env.AZURE_EUS1ACRPROD_TOKEN_USERNAME }}
+          # Container registry password
+          password: ${{ env.AZURE_EUS1ACRPROD_TOKEN_PASSWORD }}
+
+      - name: Run container-scan Action
+        uses: datavant/datavant-actions/security/container-scan@v2
+        with:
+          image: ${{ inputs.image_name }}
+          file: .
+          pod_name: App-CorpSys
+          app_name: ${{ inputs.app_name }}
+          federal: false
+          commercial: true
